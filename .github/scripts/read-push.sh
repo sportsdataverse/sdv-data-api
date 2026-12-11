@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2153 # SPEC and BRANCH come from the environment
 # Read a push to spec-sync/api-vX.Y.Z and say what is left to do with it. Run by
 # .github/workflows/release.yml in a full clone, checked out at the pushed commit.
 #
@@ -10,6 +11,7 @@
 #      spec-diff.md.
 # A push that must not be released ends here with an ::error:: line and exit 1.
 set -euo pipefail
+: "${BRANCH:?}" "${SPEC:?}" "${RUNNER_TEMP:?}" "${GITHUB_OUTPUT:?}" # all set by the caller
 
 fail() {
   echo "::error::$1" >&2
