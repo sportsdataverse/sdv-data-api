@@ -1,0 +1,23 @@
+name: ci
+
+# Checks the release script on every pull request. A release itself (a push to
+# spec-sync/api-v*) is handled by release.yml.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  scripts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: shellcheck
+        run: shellcheck .github/scripts/*.sh
+      - name: read-push.sh self-check
+        run: .github/scripts/read-push.test.sh

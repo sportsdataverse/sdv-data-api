@@ -1,0 +1,131 @@
+name: release
+
+# How a Data API release is published here.
+#
+# The API's release process pushes the API's public OpenAPI spec to branch
+# spec-sync/api-vX.Y.Z: one commit on top of main that changes
+# openapi/sdv-data-api.openapi.json and nothing else, and whose message carries the
+# summary of what changed since the release before. On that push this workflow:
+#   1. reads the push (.github/scripts/read-push.sh): the branch is named for the
+#      spec's version, the commit is main plus the spec, and that version is neither
+#      released already nor older than one that is;
+#   2. opens a pull request for it and squash-merges it;
+#   3. tags the merge api-vX.Y.Z and publishes a GitHub Release with the spec and the
+#      summary attached.
+# Nobody has to touch it. Each step looks at what is already done, so a run that stopped
+# halfway is finished by re-running it, or by the same spec being pushed again.
+#
+# What the unattended merge relies on:
+#   - Only an account that can push a branch to this repo can start it: the workflow
+#     does not run for forks or pull requests.
+#   - The pull request it merges is main plus the spec file, checked in step 1 by
+#     main's copy of the script, not the pushed commit's. A ruleset on main requires a
+#     pull request, so nothing reaches main another way.
+#   - This workflow file is the pushed commit's. GitHub refuses a push that changes a
+#     workflow file from a token without the Workflows permission (classic tokens: the
+#     workflow scope); a token that has it can change what runs here.
+#
+# Setup: Settings > Actions > General > "Allow GitHub Actions to create and approve pull
+# requests". No secret is used here.
+
+on:
+  push:
+    branches: ["spec-sync/api-v*"]
+
+permissions:
+  contents: read
+
+# One release at a time, so each is cut from the main the one before it merged into.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # the tag and the Release
+      pull-requests: write # open and merge the release pull request
+    env:
+      GH_REPO: ${{ github.repository }}
+      BRANCH: ${{ github.ref_name }}
+      SPEC: openapi/sdv-data-api.openapi.json
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # main's history and the tags, for read-push.sh
+          persist-credentials: false # nothing here pushes with git
+
+      - name: Read the push
+        id: push
+        # main's copy of the script: a pushed branch can change files under
+        # .github/scripts, and this step decides what gets merged. It gets no token.
+        run: |
+          git show origin/main:.github/scripts/read-push.sh > "$RUNNER_TEMP/read-push.sh"
+          bash "$RUNNER_TEMP/read-push.sh"
+
+      - name: Open and merge the pull request
+        id: merge
+        if: steps.push.outputs.on_main == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.push.outputs.version }}
+          TAG: ${{ steps.push.outputs.tag }}
+        run: |
+          # This repo's own pull request for the branch: one from a fork with the same
+          # branch name is not it.
+          mine='map(select(.isCrossRepository | not)) | .[0].number // empty'
+          {
+            echo "The public spec of the SportsDataverse Data API, version **$VERSION** (\`$SPEC\`), from the API's release process. This run merges it, tags \`$TAG\` and publishes the Release: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo
+            # a pull request body holds 65,536 characters; iconv drops a character cut in half
+            # (and exits 1 when it does, which is not a failure here)
+            head -c 60000 "$RUNNER_TEMP/spec-diff.md" | { iconv -c -f UTF-8 -t UTF-8 || true; }
+          } > "$RUNNER_TEMP/body.md"
+          pr="$(gh pr list --head "$BRANCH" --state open --json number,isCrossRepository --jq "$mine")"
+          if [ -z "$pr" ]; then
+            gh pr create --head "$BRANCH" --base main --title "release: Data API v$VERSION" --body-file "$RUNNER_TEMP/body.md"
+            pr="$(gh pr list --head "$BRANCH" --state open --json number,isCrossRepository --jq "$mine")"
+          fi
+          # --match-head-commit: merge exactly the commit step 1 read, or not at all. The
+          # merged commit keeps the summary as its body. GitHub may need a moment to work
+          # out that a pull request this size can merge, so the merge is tried a few times.
+          head -c 60000 "$RUNNER_TEMP/spec-diff.md" | { iconv -c -f UTF-8 -t UTF-8 || true; } > "$RUNNER_TEMP/commit.md"
+          for try in 1 2 3 4 5 6; do
+            if gh pr merge "$pr" --squash --match-head-commit "$GITHUB_SHA" \
+              --subject "release: Data API v$VERSION (#$pr)" --body-file "$RUNNER_TEMP/commit.md"; then
+              break
+            fi
+            if [ "$try" = 6 ]; then exit 1; fi
+            sleep 10
+          done
+          merged="$(gh pr view "$pr" --json mergeCommit --jq '.mergeCommit.oid // empty')"
+          if [ -z "$merged" ]; then
+            echo "::error::Pull request #$pr has no merge commit yet. Re-run this job: it picks up from the merge."
+            exit 1
+          fi
+          echo "sha=$merged" >> "$GITHUB_OUTPUT"
+          echo "Merged #$pr as $merged." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Tag and publish the Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.push.outputs.version }}
+          TAG: ${{ steps.push.outputs.tag }}
+          # The merge above, or on a later run the commit read-push.sh found for the tag.
+          TARGET: ${{ steps.merge.outputs.sha || steps.push.outputs.target }}
+        run: |
+          # Published already: nothing is left to do. A draft for this tag is what a
+          # create that stopped halfway leaves: it is removed and made again.
+          draft="$(gh release view "$TAG" --json isDraft --jq .isDraft || true)"
+          if [ "$draft" = false ]; then
+            echo "$TAG is already released." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "$draft" = true ]; then gh release delete "$TAG" --yes; fi
+          # a release body holds 125,000 characters
+          head -c 120000 "$RUNNER_TEMP/spec-diff.md" | { iconv -c -f UTF-8 -t UTF-8 || true; } > "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" --target "$TARGET" --title "Data API v$VERSION" --notes-file "$RUNNER_TEMP/notes.md" \
+            "$RUNNER_TEMP/sdv-data-api.openapi.json" "$RUNNER_TEMP/spec-diff.md"
+          echo "Released $TAG: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
