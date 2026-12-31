@@ -1,0 +1,4 @@
+# Primary maintainer for reporting and release controls. Review is advisory.
+/SECURITY.md @saiemgilani
+/.github/ @saiemgilani
+/openapi/ @saiemgilani
